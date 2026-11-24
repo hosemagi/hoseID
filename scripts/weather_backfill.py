@@ -16,10 +16,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
-from pathlib import Path
-
+import urllib.error
 import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
 
 # this repo's src first: the venv's editable install may point at another checkout
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -28,6 +28,7 @@ from hoseid.schema import SIGHTINGS_COLUMNS, ensure_columns
 from hoseid.site import TZ as SITE_TZ
 
 DB = Path.home() / "trailcam/tags/wildlife.db"
+PAST_DAYS = 92  # matches open-meteo's past_days: the oldest row this can fill
 LAT, LON = 39.3212, -120.9713
 TZ = SITE_TZ.key   # Open-Meteo wants the IANA name
 WEATHER_URL = (
@@ -94,9 +95,32 @@ def main() -> int:
     conn = fsio.connect_rw(DB, row_factory=True)
     ensure_columns(conn, "sightings", {"weather": SIGHTINGS_COLUMNS["weather"]})
 
-    series = build_series()
-    where = "" if args.refresh else "WHERE weather IS NULL"
+    # Without --refresh only fetch when there are rows that can actually be
+    # filled: a NULL weather with a non-empty time inside the 92-day window.
+    # Rows with no time, or older than the window, can never be filled, so
+    # count them (and skip the network) rather than fetching for nothing.
+    if not args.refresh:
+        since = (datetime.now(SITE_TZ) - timedelta(days=PAST_DAYS)).date().isoformat()
+        pending, outside, skipped = conn.execute(
+            "SELECT"
+            " COALESCE(SUM(time != '' AND date >= ?), 0),"
+            " COALESCE(SUM(time != '' AND date < ?), 0),"
+            " COALESCE(SUM(time IS NULL OR time = ''), 0)"
+            " FROM sightings WHERE weather IS NULL", (since, since)).fetchone()
+        if not pending:
+            print(f"weather: nothing to fill ({skipped} skipped, "
+                  f"{outside} outside range)")
+            return 0
+
+    try:
+        series = build_series()
+    except (urllib.error.URLError, TimeoutError, OSError,
+            json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+        print(f"ERROR weather_backfill: open-meteo unreachable ({e})")
+        return 1
+
     filled = missing = skipped = 0
+    where = "" if args.refresh else "WHERE weather IS NULL"
     for s in conn.execute(f"SELECT sighting_id, date, time FROM sightings {where}"):
         if not s["time"]:
             skipped += 1
