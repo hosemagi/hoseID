@@ -265,6 +265,7 @@ async function show() {
   } else { $('species').style.display = 'none'; }
   const isVideo = item.media_type === 'video' || item.image.endsWith('.mp4');
   const img = $('photo'), vid = $('clip');
+  clearBoxes();   // the previous capture's boxes; the new media redraws once it is on its frame
   if (isVideo) {
     img.style.display = 'none';
     vid.style.display = 'block';
@@ -343,8 +344,12 @@ function boxMedia() {
   return $('clip').style.display !== 'none' ? $('clip') : $('photo');
 }
 
-function drawBoxes(item) {
+function clearBoxes() {
   document.querySelectorAll('.box,.zone').forEach(b => b.remove());
+}
+
+function drawBoxes(item) {
+  clearBoxes();
   if (!item) return;
   const m = boxMedia(), W = m.clientWidth, H = m.clientHeight;
   const zones = ZONES[item.device_id] || [];
@@ -478,13 +483,17 @@ window.addEventListener('resize', () => queue[pos] && drawBoxes(queue[pos]));
 
 // Boxes describe ONE sampled frame: draw while the clip sits on it, hide once
 // the reviewer plays or scrubs away (stale boxes would point at the wrong frame).
-$('clip').addEventListener('seeked', () => {
+// loadeddata covers a sampled frame at 0 s and a currentTime set before metadata,
+// where no seeked event fires.
+function syncVideoBoxes() {
   const item = queue[pos];
   if (!item) return;
   const near = videoFrame != null && Math.abs($('clip').currentTime - videoFrame) < 1.0;
   if (near) drawBoxes(item);
-  else document.querySelectorAll('.box,.zone').forEach(b => b.remove());
-});
+  else clearBoxes();
+}
+$('clip').addEventListener('seeked', syncVideoBoxes);
+$('clip').addEventListener('loadeddata', syncVideoBoxes);
 
 if (!showMeta) $('meta').style.display = 'none';
 loadConfig().then(loadQueue);
