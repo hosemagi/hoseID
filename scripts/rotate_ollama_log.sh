@@ -11,7 +11,7 @@
 #
 # This does NOT touch --log-verbosity, which cannot be changed without restarting the app.
 #
-# Before truncating, the old log is gzipped into $LOG_ARCHIVE_DIR (default: the Carbonite backup
+# Before truncating, the old log is gzipped into $LOG_ARCHIVE_DIR (default: the Vault backup
 # drive) as ollama-server.log.<UTC stamp>.gz. If that is not writable (drive absent or locked, or
 # macOS refusing a launchd job access to a removable volume) it goes to $LOG_ARCHIVE_FALLBACK
 # (default ~/logs/archive), which the Carbonite backup run sweeps onto the drive. If neither
@@ -20,7 +20,7 @@
 set -u
 
 LOG="${HOME}/.ollama/logs/server.log"
-ARCHIVE_DIR=${LOG_ARCHIVE_DIR:-/Volumes/Carbonite/backups/logs}
+ARCHIVE_DIR=${LOG_ARCHIVE_DIR:-/Volumes/Vault/backups/logs}
 ARCHIVE_FALLBACK=${LOG_ARCHIVE_FALLBACK:-$HOME/logs/archive}
 MAX_BYTES=${OLLAMA_LOG_MAX_BYTES:-524288000}   # 500 MB
 STAMP=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
