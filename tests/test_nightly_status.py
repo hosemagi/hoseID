@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -258,3 +259,13 @@ def test_nightly_sh_weather_and_encounter_failures_are_recorded_not_fatal(tmp_pa
     assert data["ok"] is False
     exits = {s["name"]: s["exit"] for s in data["steps"]}
     assert exits["weather_backfill"] == 1 and exits["build_encounters"] == 4
+
+
+def test_nightly_sh_names_only_existing_scripts():
+    """Every script nightly.sh runs must exist, so the 02:30 daemon never
+    reaches for a deleted one-off."""
+    text = (REPO_ROOT / "scripts" / "nightly.sh").read_text()
+    called = re.findall(r"scripts/([A-Za-z0-9_]+\.(?:py|sh))", text)
+    assert called, "no script calls found in nightly.sh"
+    missing = [s for s in called if not (REPO_ROOT / "scripts" / s).exists()]
+    assert not missing, f"nightly.sh names missing scripts: {missing}"

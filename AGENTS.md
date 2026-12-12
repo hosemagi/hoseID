@@ -57,8 +57,8 @@
   pipeline or log sync makes the script exit non-zero.
 - Fetch daemon: LaunchDaemon `com.hoseid.fetch` (`.venv-fetch/bin/python -m
   fetchers.daemon`, log `~/logs/hoseid-fetch.log`). Don't run it (or
-  `--once`, or scripts/backfill_arlo.py) to test a change: it talks to the
-  live Reveal/Arlo accounts and lands captures. Config is
+  `--once`) to test a change: it talks to the live Reveal/Arlo accounts
+  and lands captures. Config is
   `~/.config/hoseid-fetch/credentials.toml` (don't read it); state is
   `~/trailcam/derived/fetch-state.json`.
 - The Reveal archive is immutable; never write under the archive roots.
