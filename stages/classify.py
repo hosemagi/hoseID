@@ -33,6 +33,71 @@ class FullFrameError(RuntimeError):
     """Stage 2 was handed something that is not a detector crop."""
 
 
+def _cache_dir(home: str | None = None) -> Path:
+    """Where kagglehub puts models: $HOME/.cache/kagglehub/models."""
+    root = Path(home).expanduser() if home else Path.home()
+    return root / ".cache" / "kagglehub" / "models"
+
+
+def _cache_is_complete(cache: Path) -> bool:
+    """True when <cache> holds a downloaded, self-contained copy of the model.
+
+    kagglehub marks a finished download with an empty `<n>.complete` file beside the
+    directory. Inside it, every file info.json names must be there: a missing one makes
+    SpeciesNet fetch it (and for the detector -- a URL -- that means a network call),
+    which is exactly what we are avoiding.
+    """
+    info_path = cache / "info.json"
+    try:
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    for key in ("classifier", "classifier_labels", "taxonomy", "geofence"):
+        name = info.get(key)
+        if not isinstance(name, str) or not name or not (cache / name).exists():
+            return False
+    # The detector is a URL. SpeciesNet's ModelInfo looks for it under the URL flattened
+    # (query dropped, ':' and '/' -> '_'; on nvlm that is
+    # `https___github.com_agentmorris_MegaDetector_releases_download_v5.0_md_v5a.0.0.pt`)
+    # and downloads it if that exact file is absent, so require exactly that name.
+    detector = info.get("detector")
+    if not isinstance(detector, str) or not detector:
+        return False
+    if detector.startswith(("http://", "https://")):
+        detector = detector.split("?", 1)[0].replace(":", "_").replace("/", "_")
+    return (cache / detector).exists()
+
+
+def resolve_classifier(handle: str = CLASSIFIER_KAGGLE, home: str | None = None) -> str:
+    """Resolve a kaggle: handle to the cached model directory, or the handle itself.
+
+    SpeciesNet's ModelInfo accepts a plain directory, and passing one makes no network
+    call -- unlike the kaggle handle, which asks Kaggle for the model's current version
+    on every load. So a complete cache is preferred: it survives a DNS blip or an
+    internet outage (2026-12-03 skipped a night of stage 2 on that account) and it pins
+    the weights, keeping the provenance the runs table records honest. Falls back to the
+    handle whenever the cache is missing or partial.
+    """
+    parts = handle.split(":")
+    if len(parts) != 2 or parts[0] != "kaggle":
+        return handle                      # not ours to resolve; let kagglehub deal with it
+    fields = parts[1].split("/")
+    if len(fields) != 4:
+        return handle
+    owner, model, framework, variation = fields
+    root = _cache_dir(home) / owner / model / framework / variation
+    if not root.is_dir():
+        return handle
+    versions = [p.name for p in root.iterdir()
+                if p.is_dir() and p.name.isdigit() and (root / f"{p.name}.complete").exists()]
+    if not versions:
+        return handle
+    newest = root / max(versions, key=int)
+    return str(newest) if _cache_is_complete(newest) else handle
+
+
 class Geofencer:
     """Applies the geofence and taxonomic roll-up to raw classifier output.
 
@@ -109,7 +174,9 @@ def main() -> int:
 
     from speciesnet import SpeciesNet
 
-    net = SpeciesNet(CLASSIFIER_KAGGLE, components="classifier", multiprocessing=False)
+    model = resolve_classifier()
+    print(f"  classifier source: {model}")
+    net = SpeciesNet(model, components="classifier", multiprocessing=False)
     geofencer = Geofencer(net, args.country, args.admin1, enabled=not args.no_geofence)
     tmap_version = taxonomy.map_version()
 
