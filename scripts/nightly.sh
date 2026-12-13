@@ -27,6 +27,15 @@ record() {
     "${STATUS[@]}" step "$1" "$2" --started "$step_started" || true
 }
 
+# Hold a restart lock for the run: hoseserv's improver merges builds (and restarts
+# services, this repo's included) only on a tick that finds no lock held
+# (hoseserv app/services/restart_lock.py). The file names the unix time it
+# expires at, so a run that dies without cleaning up blocks nothing for long.
+# Never fatal: a lock that cannot be written must not stop the nightly.
+RESTART_LOCK="${RESTART_LOCK_DIR:-$HOME/Library/Application Support/hose/restart-locks}/hoseid-nightly"
+{ mkdir -p "$(dirname "$RESTART_LOCK")" && echo $(( $(date +%s) + 7200 )) > "$RESTART_LOCK"; } 2>/dev/null || true
+trap 'rm -f "$RESTART_LOCK" 2>/dev/null || true' EXIT
+
 "${STATUS[@]}" begin || true
 
 # Serialize against the daemon's real-time alert pipeline (macOS has no
