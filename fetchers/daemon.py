@@ -12,8 +12,8 @@ Run:  .venv-fetch/bin/python -m fetchers.daemon [--once] [--backfill-hours N]
 Loop shape: Reveal polls on a fixed interval (no push channel exists; the
 cameras batch-transmit anyway). Arlo sweeps when the event stream reports
 media activity — debounced — and on a slow fixed interval as a catch-all.
-Pi-camera clips are polled from the local hoseserv (fetchers/picam.py); that
-source alerts like the others but never restarts the daemon, since a restart
+Pi-camera clips come from the local hoseserv (fetchers/picam.py) when it
+says a recording finished, and on an hourly catch-all poll; that source alerts like the others but never restarts the daemon, since a restart
 cannot fix hoseserv or a Pi being down and would only cut the Arlo session.
 A source failing never stops the other; repeated failures alert through
 hoseflow (report_health, ntfy as fallback), and past
@@ -179,6 +179,18 @@ def run_source(name: str, fn, *, cfg: dict, state: State,
         return []
 
 
+def wait_any(events, timeout: float, tick: float = 1.0) -> bool:
+    """Sleep until one of `events` is set or `timeout` passes. True if set."""
+    deadline = time.time() + timeout
+    while True:
+        if any(e.is_set() for e in events):
+            return True
+        left = deadline - time.time()
+        if left <= 0:
+            return False
+        time.sleep(min(tick, left))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
@@ -219,8 +231,14 @@ def main() -> int:
     picam_interval = cfg["fetch"]["picam_interval_s"]
     failures = {"reveal": 0, "arlo": 0, "picam": 0}
     next_run = {"reveal": 0.0, "arlo": 0.0}
+    wake = [arlo.sweep_wanted]
+    picam_watch = None
     if picam_interval:
         next_run["picam"] = 0.0
+        if not args.once:
+            picam_watch = picam_mod.Watcher(cfg)
+            picam_watch.start()
+            wake.append(picam_watch.wanted)
 
     def run(name: str, fn) -> list[str]:
         return run_source(name, fn, cfg=cfg, state=state, failures=failures,
@@ -228,7 +246,7 @@ def main() -> int:
 
     log(f"hoseid-fetch up (reveal every {reveal_interval}s, "
         f"arlo sweep every {arlo_interval}s + event-driven, "
-        + (f"pi cameras every {picam_interval}s)" if picam_interval
+        + (f"pi cameras on notice + every {picam_interval}s)" if picam_interval
            else "pi cameras off)"))
 
     while True:
@@ -243,7 +261,10 @@ def main() -> int:
                 time.sleep(20)   # debounce: let the clip finish uploading
             fresh += run("arlo", arlo.sweep)
             next_run["arlo"] = time.time() + arlo_interval
-        if picam_interval and now >= next_run["picam"]:
+        announced = picam_watch is not None and picam_watch.wanted.is_set()
+        if picam_interval and (announced or now >= next_run["picam"]):
+            if announced:
+                picam_watch.wanted.clear()   # before the pass: a notice during it asks again
             fresh += run("picam", lambda: picam_mod.poll(cfg, state, backfill_h))
             next_run["picam"] = time.time() + picam_interval
         if fresh:
@@ -258,7 +279,7 @@ def main() -> int:
         if args.once:
             break
         # wake early for arlo events, otherwise tick towards the next poll
-        arlo.sweep_wanted.wait(timeout=min(30.0, max(1.0,
+        wait_any(wake, min(30.0, max(1.0,
             min(next_run.values()) - time.time())))
         if stopping["flag"]:
             break

@@ -206,3 +206,58 @@ def test_sidecar_is_a_valid_video_capture(tmp_path):
     assert sc.media_type == "video" and sc.probe_status == "failed"
     assert sc.vendor_asset_id == f"nvws/{row['name']}"
     assert sc.capture_time == NOW - timedelta(minutes=20)
+
+
+# --- Watcher: a pass is asked for when hoseserv announces a recording -------
+
+def _watcher(monkeypatch, answers):
+    """A Watcher whose long polls get `answers` in turn (a dict body, an int
+    status, or an exception to raise). Returns (watcher, calls, logs)."""
+    calls, logs = [], []
+
+    def get(url, params, headers, timeout, verify):
+        calls.append((url, dict(params)))
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        if isinstance(a, int):
+            return SimpleNamespace(status_code=a, raise_for_status=lambda: None)
+        return SimpleNamespace(status_code=200, json=lambda: a,
+                               raise_for_status=lambda: None)
+    monkeypatch.setattr(picam, "requests", SimpleNamespace(get=get))
+    monkeypatch.setattr(picam, "log", logs.append)
+    return picam.Watcher(CFG), calls, logs
+
+
+def test_watcher_asks_for_a_pass_only_when_something_changed(monkeypatch):
+    w, calls, logs = _watcher(monkeypatch, [
+        {"token": "b-0", "changed": False},
+        {"token": "b-0", "changed": False},
+        {"token": "b-1", "changed": True}])
+    assert w.step() == 0 and w.step() == 0 and not w.wanted.is_set()
+    assert w.step() == 0 and w.wanted.is_set()
+    assert calls[0] == ("https://127.0.0.1:8000/camera/api/recordings/wait",
+                        {"after": "", "timeout": picam.WAIT_S})
+    assert [c[1]["after"] for c in calls] == ["", "b-0", "b-0"]
+    assert logs == []
+
+
+def test_watcher_outage_logs_once_without_error_and_recovers(monkeypatch):
+    w, calls, logs = _watcher(monkeypatch, [
+        {"token": "b-3", "changed": False},
+        OSError("refused"), OSError("refused"),
+        {"token": "c-0", "changed": True}])      # hoseserv came back restarted
+    assert w.step() == 0
+    assert w.step() == picam.WAIT_RETRY_S and w.step() == picam.WAIT_RETRY_S
+    assert not w.wanted.is_set()
+    assert w.step() == 0 and w.wanted.is_set()
+    assert calls[-1][1]["after"] == "b-3"
+    assert len(logs) == 2 and "unavailable" in logs[0] and "back" in logs[1]
+    assert not any("ERROR" in line for line in logs)
+
+
+def test_watcher_backs_off_on_a_hoseserv_without_the_route(monkeypatch):
+    w, _calls, logs = _watcher(monkeypatch, [404, 404])
+    assert w.step() == picam.WAIT_UNSUPPORTED_RETRY_S
+    assert w.step() == picam.WAIT_UNSUPPORTED_RETRY_S
+    assert len(logs) == 1 and not w.wanted.is_set()

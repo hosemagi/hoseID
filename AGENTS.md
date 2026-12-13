@@ -62,8 +62,10 @@
   `~/.config/hoseid-fetch/credentials.toml` (don't read it); state is
   `~/trailcam/derived/fetch-state.json`.
 - Its third source is hoseserv's own (Pi) cameras (`fetchers/picam.py`):
-  every `[fetch] picam_interval_s` (default 60; 0 = off) it asks the local
-  hoseserv for other nodes' recordings and lands each finished clip as a
+  the node that finishes a recording tells the local hoseserv, the daemon
+  waits on hoseserv's long poll (`/camera/api/recordings/wait`) and then
+  asks it for other nodes' recordings; `[fetch] picam_interval_s` (default
+  3600; 0 = off) is only the catch-all poll. Each finished clip lands as a
   video capture (station = the camera's hoseserv name, device id
   `<node>:<camera id>`, vendor `hoseserv`). A camera seen for the first time
   starts at "now": older clips are never landed. It pages when it keeps

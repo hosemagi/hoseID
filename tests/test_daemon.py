@@ -345,3 +345,13 @@ def test_picam_alerts_but_never_restarts_the_daemon(captured):
     assert failures["picam"] == daemon.FAILURE_RESTART_THRESHOLD + 2
     assert stopped == []
     assert notes == ["hoseid-fetch: picam failing repeatedly: hoseserv down"]
+
+
+def test_wait_any_wakes_on_either_event_or_times_out():
+    import threading
+    a, b = threading.Event(), threading.Event()
+    assert daemon.wait_any([a, b], 0.05, tick=0.01) is False
+    b.set()
+    started = time.time()
+    assert daemon.wait_any([a, b], 5) is True
+    assert time.time() - started < 1

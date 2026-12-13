@@ -31,8 +31,9 @@ def load_config() -> dict:
     fetch = cfg.setdefault("fetch", {})
     fetch.setdefault("reveal_interval_s", 300)
     fetch.setdefault("arlo_sweep_interval_s", 900)
-    # hoseserv's own (Pi) cameras; 0 turns the source off
-    fetch.setdefault("picam_interval_s", 60)
+    # hoseserv's own (Pi) cameras: the catch-all poll (new clips are
+    # announced, see fetchers/picam.py); 0 turns the source off
+    fetch.setdefault("picam_interval_s", 3600)
     fetch.setdefault("backfill_hours", 0)
     return cfg
 

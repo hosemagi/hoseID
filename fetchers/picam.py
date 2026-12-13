@@ -16,6 +16,12 @@ under CURSOR_KEY. A camera seen for the first time starts at "now" (or
 backfill_hours ago), so clips that predate this source are never landed:
 the landing zone is append-only and they cannot be taken back out.
 
+The daemon does not find clips by polling: the node that finishes a
+recording tells this machine's hoseserv, and Watcher waits on hoseserv's
+long-poll (/camera/api/recordings/wait) and asks the daemon for a pass the
+moment that happens. The fixed interval (hourly) is only the catch-all for a
+notice lost while either end was restarting.
+
 hoseserv writes a clip in place and makes its thumbnail afterwards, so a clip
 without a thumbnail may still be growing and is left for a later poll; after
 READY_WITHOUT_THUMB_S it is taken anyway (thumbnail extraction can fail).
@@ -23,6 +29,8 @@ READY_WITHOUT_THUMB_S it is taken anyway (thumbnail extraction can fail).
 from __future__ import annotations
 
 import re
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -35,6 +43,10 @@ from hoseid.landing import ImmutabilityError  # noqa: E402
 
 CURSOR_KEY = "picam_cursors"
 LIST_PATH = "/camera/api/recordings/remote"
+WAIT_PATH = "/camera/api/recordings/wait"
+WAIT_S = 50                 # how long hoseserv holds one long poll
+WAIT_RETRY_S = 30           # hoseserv down or restarting
+WAIT_UNSUPPORTED_RETRY_S = 600   # a hoseserv without the route
 READY_WITHOUT_THUMB_S = 30 * 60
 STAMP_FMT = "%Y%m%d_%H%M%S"
 # <camera id>_<YYYYMMDD>_<HHMMSS>.mp4, the name hoseserv gives a recording.
@@ -161,3 +173,56 @@ def poll(cfg: dict, state: State, backfill_hours: float = 0,
         for e in errors:
             log(f"picam: will retry: {e}")
     return new_assets
+
+
+class Watcher(threading.Thread):
+    """Sets `wanted` when hoseserv says some camera finished a recording.
+
+    hoseserv's token changes on every announcement and on its own restart,
+    so the pass after an outage on its side is requested too. Failures are
+    logged once per outage, without ERROR: the interval poll still runs."""
+
+    def __init__(self, cfg: dict):
+        super().__init__(name="picam-watcher", daemon=True)
+        self.wanted = threading.Event()
+        self._base = hoseserv.base_url(cfg)
+        self._key = hoseserv.api_key(cfg)
+        self._token: str | None = None
+        self._down = False
+
+    def step(self) -> float:
+        """One long poll; how long to sleep before the next."""
+        url = self._base + WAIT_PATH
+        try:
+            resp = requests.get(
+                url, params={"after": self._token or "", "timeout": WAIT_S},
+                headers=hoseserv.headers(self._key), timeout=WAIT_S + 20,
+                verify=hoseserv.verify_for(url))
+            if resp.status_code in (404, 405):
+                if not self._down:
+                    log("picam: this hoseserv has no recording notices; "
+                        "clips wait for the interval poll")
+                self._down = True
+                return WAIT_UNSUPPORTED_RETRY_S
+            resp.raise_for_status()
+            body = resp.json()
+            token = body["token"]
+        except Exception as e:
+            if not self._down:
+                log(f"picam: recording notices unavailable "
+                    f"({type(e).__name__}); retrying")
+            self._down = True
+            return WAIT_RETRY_S
+        if self._down:
+            log("picam: recording notices back")
+            self._down = False
+        if body.get("changed"):
+            self.wanted.set()
+        self._token = token
+        return 0.0
+
+    def run(self) -> None:
+        while True:
+            delay = self.step()
+            if delay:
+                time.sleep(delay)
