@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""hoseid-fetch: auto-fetch daemon for Reveal photos and Arlo recordings.
+"""hoseid-fetch: auto-fetch daemon for Reveal photos, Arlo recordings and
+hoseserv's own (Pi) camera recordings.
 
 Run:  .venv-fetch/bin/python -m fetchers.daemon [--once] [--backfill-hours N]
 
-  --once             single pass (poll Reveal, sweep Arlo) then exit
+  --once             single pass (poll Reveal, sweep Arlo, poll Pi cameras) then exit
   --backfill-hours N on FIRST run only, set cursors N hours into the past
                      instead of "now" (ingest is idempotent, so overlap with
                      existing archive costs bandwidth, never correctness)
@@ -11,6 +12,9 @@ Run:  .venv-fetch/bin/python -m fetchers.daemon [--once] [--backfill-hours N]
 Loop shape: Reveal polls on a fixed interval (no push channel exists; the
 cameras batch-transmit anyway). Arlo sweeps when the event stream reports
 media activity — debounced — and on a slow fixed interval as a catch-all.
+Pi-camera clips are polled from the local hoseserv (fetchers/picam.py); that
+source alerts like the others but never restarts the daemon, since a restart
+cannot fix hoseserv or a Pi being down and would only cut the Arlo session.
 A source failing never stops the other; repeated failures alert through
 hoseflow (report_health, ntfy as fallback), and past
 FAILURE_RESTART_THRESHOLD the daemon exits non-zero so launchd's KeepAlive
@@ -33,6 +37,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fetchers import alerts  # noqa: E402
+from fetchers import picam as picam_mod  # noqa: E402
 from fetchers import reveal as reveal_mod  # noqa: E402
 from fetchers.arlo import (ArloFetcher, LibraryFrozenError,  # noqa: E402
                            SessionDeadError)
@@ -46,6 +51,9 @@ FAILURE_ALERT_THRESHOLD = 5
 # long before that, a wedge never does. Reveal is included on purpose: its
 # failure modes have also been "stuck until restart" (the cursor wedge).
 FAILURE_RESTART_THRESHOLD = 8
+# Sources a daemon restart cannot help: they fail when hoseserv or a Pi is
+# down. They still alert at FAILURE_ALERT_THRESHOLD.
+NO_RESTART_SOURCES = frozenset({"picam"})
 EXIT_RESTART = 3
 # Arlo expires every REST session ~90-120 min after login (fetchers/arlo.py
 # SessionDeadError), so a SessionDeadError restart is the designed steady
@@ -133,6 +141,8 @@ def run_source(name: str, fn, *, cfg: dict, state: State,
         restart, alert, routine = classify_failure(e, failures[name],
                                                    session_age, last_frozen,
                                                    now)
+        if name in NO_RESTART_SOURCES:
+            restart = alert = False
         if once:
             # --once never restarts or retries, so a dead session or a Reveal
             # hiccup there is unexpected and logs as an ERROR like any other
@@ -206,15 +216,20 @@ def main() -> int:
 
     reveal_interval = cfg["fetch"]["reveal_interval_s"]
     arlo_interval = cfg["fetch"]["arlo_sweep_interval_s"]
-    failures = {"reveal": 0, "arlo": 0}
+    picam_interval = cfg["fetch"]["picam_interval_s"]
+    failures = {"reveal": 0, "arlo": 0, "picam": 0}
     next_run = {"reveal": 0.0, "arlo": 0.0}
+    if picam_interval:
+        next_run["picam"] = 0.0
 
     def run(name: str, fn) -> list[str]:
         return run_source(name, fn, cfg=cfg, state=state, failures=failures,
                           login_at=login_at, once=args.once, stop=arlo.stop)
 
     log(f"hoseid-fetch up (reveal every {reveal_interval}s, "
-        f"arlo sweep every {arlo_interval}s + event-driven)")
+        f"arlo sweep every {arlo_interval}s + event-driven, "
+        + (f"pi cameras every {picam_interval}s)" if picam_interval
+           else "pi cameras off)"))
 
     while True:
         now = time.time()
@@ -228,6 +243,9 @@ def main() -> int:
                 time.sleep(20)   # debounce: let the clip finish uploading
             fresh += run("arlo", arlo.sweep)
             next_run["arlo"] = time.time() + arlo_interval
+        if picam_interval and now >= next_run["picam"]:
+            fresh += run("picam", lambda: picam_mod.poll(cfg, state, backfill_h))
+            next_run["picam"] = time.time() + picam_interval
         if fresh:
             # Real-time path: analyze the new captures now, alert if warranted.
             try:

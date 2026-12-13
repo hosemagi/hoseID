@@ -325,3 +325,23 @@ def test_reveal_504_streak_still_notifies_at_5_and_restarts_at_8(captured):
     assert len(notes) == 1
     assert "exiting for a launchd restart" in lines[-1]
     assert sum("transient" in line for line in lines) == 1
+
+
+def test_picam_alerts_but_never_restarts_the_daemon(captured):
+    """hoseserv or a Pi being down is not cured by a restart, and a restart
+    would cut the Arlo session: picam pages at the alert threshold only."""
+    lines, notes = captured
+    stopped = []
+
+    def poll():
+        raise RuntimeError("hoseserv down")
+
+    failures = {"reveal": 0, "arlo": 0, "picam": 0}
+    for _ in range(daemon.FAILURE_RESTART_THRESHOLD + 2):
+        assert daemon.run_source(
+            "picam", poll, cfg={}, state=None, failures=failures,
+            login_at=time.time(), once=False,
+            stop=lambda: stopped.append(True)) == []
+    assert failures["picam"] == daemon.FAILURE_RESTART_THRESHOLD + 2
+    assert stopped == []
+    assert notes == ["hoseid-fetch: picam failing repeatedly: hoseserv down"]

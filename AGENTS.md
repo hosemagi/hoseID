@@ -61,6 +61,13 @@
   and lands captures. Config is
   `~/.config/hoseid-fetch/credentials.toml` (don't read it); state is
   `~/trailcam/derived/fetch-state.json`.
+- Its third source is hoseserv's own (Pi) cameras (`fetchers/picam.py`):
+  every `[fetch] picam_interval_s` (default 60; 0 = off) it asks the local
+  hoseserv for other nodes' recordings and lands each finished clip as a
+  video capture (station = the camera's hoseserv name, device id
+  `<node>:<camera id>`, vendor `hoseserv`). A camera seen for the first time
+  starts at "now": older clips are never landed. It pages when it keeps
+  failing but never restarts the daemon.
 - The Reveal archive is immutable; never write under the archive roots.
   Live data: ~/trailcam/landing (assets/sidecars, stations.json,
   station_overrides.json, station_health.json), ~/trailcam/derived

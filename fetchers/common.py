@@ -31,6 +31,8 @@ def load_config() -> dict:
     fetch = cfg.setdefault("fetch", {})
     fetch.setdefault("reveal_interval_s", 300)
     fetch.setdefault("arlo_sweep_interval_s", 900)
+    # hoseserv's own (Pi) cameras; 0 turns the source off
+    fetch.setdefault("picam_interval_s", 60)
     fetch.setdefault("backfill_hours", 0)
     return cfg
 
@@ -56,9 +58,11 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def download(url: str, dest: Path, timeout: int = 120) -> Path:
+def download(url: str, dest: Path, timeout: int = 120, *,
+             headers: dict | None = None, verify: bool = True) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with requests.get(url, stream=True, timeout=timeout) as r:
+    with requests.get(url, stream=True, timeout=timeout, headers=headers,
+                      verify=verify) as r:
         r.raise_for_status()
         tmp = dest.with_suffix(dest.suffix + ".part")
         with open(tmp, "wb") as fh:
