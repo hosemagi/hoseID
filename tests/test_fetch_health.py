@@ -32,13 +32,20 @@ class Webhook:
 
     def __init__(self):
         self.calls = []
-        self.fail = None          # None | "raise" | "500" | "unfired"
+        self.fail = None          # None | "raise" | "500" | "unfired" | "404"
 
     def post(self, url, json=None, headers=None, **kw):
         self.calls.append({"url": url, "json": json, "headers": headers, **kw})
         if self.fail == "raise":
             raise ConnectionError("hoseserv down")
         fail = self.fail
+        if fail == "404":
+            # A missing webhook device, as requests raises it: the HTTPError
+            # carries the response whose status_code is what common.py reads.
+            resp = mock.Mock()
+            resp.status_code = 404
+            raise common.requests.exceptions.HTTPError(
+                "404 Client Error", response=resp)
 
         class Resp:
             def raise_for_status(self):
@@ -134,6 +141,28 @@ def test_dead_hoseflow_falls_back_to_ntfy(webhook, ntfy, tmp_path, mode):
                     "hoseid-fetch: reveal recovered"]
     assert _verdicts(webhook) == ["BROKEN", "HEALTHY"]
     assert state.get("fetch_health_reveal") == "HEALTHY"
+
+
+def test_health_404_still_falls_back_to_ntfy(webhook, ntfy, monkeypatch,
+                                              tmp_path):
+    """The whole path for a node that has not been seeded yet: hoseID logs a
+    plain line (no ERROR — the missing device is not a fault), still pages
+    through ntfy for both transitions, and still remembers the verdict so the
+    recovery is announced once."""
+    webhook.fail = "404"
+    lines = []
+    # after the `ntfy` fixture, so this is what the daemon's log() calls hit
+    monkeypatch.setattr(common, "log", lines.append)
+    state, failures = State(tmp_path / "s.json"), {"reveal": 0}
+    for _ in range(daemon.FAILURE_ALERT_THRESHOLD + 1):
+        _pass(state, failures, fail=True)
+    _pass(state, failures, fail=False)
+    assert ntfy == ["hoseid-fetch: reveal failing repeatedly: Reveal 504",
+                    "hoseid-fetch: reveal recovered"]
+    assert _verdicts(webhook) == ["BROKEN", "HEALTHY"]
+    assert state.get("fetch_health_reveal") == "HEALTHY"
+    assert lines.count("health: no hoseflow device yet; using ntfy") == 2
+    assert not [ln for ln in lines if "ERROR" in ln and "hoseflow" in ln]
 
 
 def _freeze(state):

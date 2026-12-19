@@ -153,6 +153,15 @@ def post_to_hoseflow(url: str, key: str, payload: dict,
         resp.raise_for_status()
         return resp.json()
     except Exception as e:
+        # A 404 on the fetch-health post just means the webhook device does
+        # not exist on this node yet (nothing was seeded there), and the
+        # caller's ntfy fallback covers it: a plain line, not an ERROR. Any
+        # other label keeps its 404 as a real fault.
+        if (isinstance(e, requests.exceptions.HTTPError)
+                and getattr(getattr(e, "response", None), "status_code", None) == 404
+                and label == "health"):
+            log(f"{label}: no hoseflow device yet; using ntfy")
+            return None
         log(f"{label}: ERROR hoseflow webhook failed: {type(e).__name__}: {e}")
         return None
 

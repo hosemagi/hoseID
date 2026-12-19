@@ -60,6 +60,23 @@ class Resp:
         return self.body
 
 
+class HTTPResp:
+    """A 404 as requests raises it: raise_for_status carries the response."""
+
+    def __init__(self, status=404):
+        self.status = status
+        self.response = mock.Mock()
+        self.response.status_code = status
+
+    def raise_for_status(self):
+        import requests
+        raise requests.exceptions.HTTPError(f"{self.status} Client Error",
+                                            response=self.response)
+
+    def json(self):
+        raise AssertionError("a 404 has no body to read")
+
+
 @pytest.fixture
 def logged(monkeypatch):
     lines = []
@@ -109,6 +126,36 @@ def test_post_returns_none_on_http_error(monkeypatch, logged):
     assert common.post_to_hoseflow("https://h/w", "k", {}, "health") is None
     assert logged == ["health: ERROR hoseflow webhook failed: "
                       "RuntimeError: 500 Server Error"]
+
+
+def test_health_404_is_info_not_an_error(monkeypatch, logged):
+    """The webhook device missing on a node is not a fault: hoseID pages
+    through ntfy either way, so the log line says INFO, not ERROR."""
+    monkeypatch.setattr(common.requests, "post", lambda url, **kw: HTTPResp(404))
+    assert common.post_to_hoseflow("https://h/w", "k", {}, "health") is None
+    assert logged == ["health: no hoseflow device yet; using ntfy"]
+
+
+@pytest.mark.parametrize("label", ["alerts", "health"])
+def test_non_404_errors_stay_errors(monkeypatch, logged, label):
+    """Only a 404 on the health label is 'no device yet'; a 403 is a real
+    fault whatever the label."""
+    monkeypatch.setattr(common.requests, "post",
+                        lambda url, **kw: HTTPResp(403))
+    assert common.post_to_hoseflow("https://h/w", "k", {}, label) is None
+    assert logged == [
+        (f"{label}: ERROR hoseflow webhook failed: "
+         "HTTPError: 403 Client Error")]
+
+
+def test_alerts_404_stays_an_error(monkeypatch, logged):
+    """A 404 on the wildlife alerts webhook is a real fault (that device has
+    always existed), so it keeps its ERROR line."""
+    monkeypatch.setattr(common.requests, "post", lambda url, **kw: HTTPResp(404))
+    assert common.post_to_hoseflow("https://h/w", "k", {}, "alerts") is None
+    assert logged == [
+        ("alerts: ERROR hoseflow webhook failed: "
+         "HTTPError: 404 Client Error")]
 
 
 def test_health_url_derives_from_alerts_url():
