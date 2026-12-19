@@ -25,6 +25,12 @@ CREDS_PATH = Path.home() / ".config/hoseid-fetch/credentials.toml"
 STATE_PATH = paths.derived_dir() / "fetch-state.json"
 TMP_DIR = Path.home() / ".config/hoseid-fetch/tmp"
 
+# fetch-state.json contract keys (read by hoseserv's System page; see
+# AGENTS.md and tests/test_fetch_state_contract.py). A source with no
+# fetch_health_<source> key is HEALTHY, the same default this module uses.
+HEALTH_KEY_FMT = "fetch_health_{source}"
+DEFAULT_HEALTH = "HEALTHY"
+
 
 def load_config() -> dict:
     cfg = tomllib.loads(CREDS_PATH.read_text())
@@ -193,9 +199,9 @@ def report_health(cfg: dict, state: State, source: str, ok: bool,
     a launchd restart while a source is failing, and an in-memory flag would
     forget BROKEN and never announce the recovery. ntfy (notify()) is the
     fallback whenever hoseflow didn't deliver, so an alert can't go silent."""
-    key = f"fetch_health_{source}"
-    verdict = "HEALTHY" if ok else "BROKEN"
-    if state.get(key, "HEALTHY") == verdict:
+    key = HEALTH_KEY_FMT.format(source=source)
+    verdict = DEFAULT_HEALTH if ok else "BROKEN"
+    if state.get(key, DEFAULT_HEALTH) == verdict:
         return
     if not push_health(cfg, source, verdict, failures, None if ok else error):
         notify(cfg, f"hoseid-fetch: {source} recovered" if ok else fallback_msg)

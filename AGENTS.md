@@ -115,6 +115,17 @@
   fetch-state.json); those keys are a contract with the `fetch-*` rules in
   hoseserv docs/ALERTS.md. Unless hoseflow reports a notification sent, it
   falls back to `notify()` (ntfy).
+- `~/trailcam/derived/fetch-state.json` (written atomically by
+  `fetchers/common.py State`) is a contract with hoseserv's System page, which
+  reads it for one "Trail-cam fetch" row per source
+  (hoseserv app/projects/stack/fetch.py; tests/test_fetch_state_contract.py
+  here fails if a key is renamed). Contract keys, all optional on read:
+  `reveal_cursor_ms` (int epoch ms of the newest Reveal clip); `arlo_cursors`
+  ({device_id: epoch ms}); `picam_cursors` ({'peer:cam': 'YYYYMMDD_HHMMSS'
+  UTC string, NOT ms); `fetch_health_<source>` ('HEALTHY'|'BROKEN', written
+  only on a transition, absent means HEALTHY); `arlo_frozen_restart_at`
+  (epoch seconds, the last frozen-library restart). Other keys
+  (alert_cooldowns, arlo_names) are not part of the contract.
 - After editing it, restart the fetch daemon (it runs from `.venv-fetch`):
   `sudo launchctl kickstart -k system/com.hoseid.fetch`.
 
