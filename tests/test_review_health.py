@@ -7,7 +7,7 @@ read-only and reports the unreviewed capture count; a 503 means a DB could not
 be read. _QuietHealth stops uvicorn logging every successful poll.
 
 Per AGENTS.md: import app and monkeypatch the hardcoded module constants
-directly (no paths.py refactor); init_db() at import is idempotent and safe.
+directly (no paths.py refactor); importing app opens no database.
 """
 import json
 import logging

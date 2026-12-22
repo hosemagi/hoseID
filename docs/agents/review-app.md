@@ -10,8 +10,10 @@ Part of this repo's agent notes; `AGENTS.md` at the repo root is the short list 
 - The right pattern: `import app`, then monkeypatch the constants
   directly (app.DETECTIONS_DB = tmp_db, app.ASSETS = tmp_assets, ...)
   and call the handler functions (e.g. app.queue()) as plain functions.
-  init_db() runs at import time and is idempotent (CREATE IF NOT EXISTS
-  against the real tags.db), so importing is safe.
+  Importing app opens no database: init_db() runs at service startup (the
+  FastAPI lifespan), not at import (`tests/test_app_import.py`). After you
+  repoint `app.DB_PATH`, call `app.init_db()` yourself to create the
+  reviews/zone tables in the tmp DB.
 - HOSEID_ROOT redirection works only for code that goes through
   src/hoseid/paths.py (the pipeline stages, tests/test_video.py pattern).
 - Seed schemas by applying migrations/detections/*.sql to the tmp DB.

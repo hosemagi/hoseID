@@ -7,7 +7,7 @@ the clip happens to be showing. Stills must carry the key as None so one
 consumer handles both media types.
 
 Per AGENTS.md: import app and monkeypatch the hardcoded module constants
-directly (no paths.py refactor); init_db() at import is idempotent and safe.
+directly (no paths.py refactor); importing app opens no database.
 """
 from __future__ import annotations
 

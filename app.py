@@ -31,6 +31,7 @@ Exclusion zones are the ONE lossy layer in the pipeline, so they carry guards:
   - suppressed detections stay countable via /api/suppressed
 """
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -285,9 +286,20 @@ def _install_access_filter() -> None:
 
 _install_access_filter()
 
-init_db()
 
-app = FastAPI(title="hoseID review")
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    """Create or migrate tags.db when the service starts, not when this
+    module is imported. It used to run at import, so collecting the test
+    suite (every test file does `import app`) opened the real tags.db and
+    would have applied a new column or table to it before any test had
+    pointed DB_PATH at a temp file. Tests call init_db() themselves after
+    they repoint DB_PATH."""
+    init_db()
+    yield
+
+
+app = FastAPI(title="hoseID review", lifespan=_lifespan)
 
 
 def now_iso():
