@@ -76,6 +76,8 @@ and fetch-daemon notices (an Arlo camera rename applied or refused, an empty Arl
 `reviews` table of `tags/tags.db` (species tags, sex M/F, one or more `+`-joined individual or
 person names, exclusion zones, camera epochs). `/api/queue` takes `status`, `device`, `sort`
 and `since=YYYY-MM-DD` (local date; the last was added for hoseserv's camreview history).
+`/api/report` scores the latest run against the verdicts (all time and the last 90 days, zones
+applied, cached 5 minutes) for the "How the AI is doing" panel on hoseserv's Camera Review page.
 
 **Nightly** (`scripts/nightly.sh`). `hoseid run --run-id nightly --threshold 0.1`, then
 `sync_wildlife_log.py` (reviewed animal captures → `tags/wildlife.db` sightings),

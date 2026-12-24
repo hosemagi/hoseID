@@ -38,7 +38,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -49,7 +49,7 @@ from pydantic import BaseModel
 
 # this repo's src: the megadetector venv has no hoseid install
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
-from hoseid import fsio, zones as zone_rule
+from hoseid import fsio, reviews as review_scoring, zones as zone_rule
 from hoseid.schema import (
     EXCLUSION_ZONES_COLUMNS,
     REVIEWS_COLUMNS,
@@ -742,6 +742,106 @@ def health() -> JSONResponse:
         return JSONResponse(status_code=503,
                             content={"ok": False, "error": f"{where}: {e}"})
     return JSONResponse({"ok": True, "queue_depth": len(captures - reviewed)})
+
+
+# --- how often the AI was right (read by hoseserv's Camera Review page) -------
+REPORT_RECENT_DAYS = 90
+REPORT_TTL_S = 300
+REPORT_THIN_BELOW = 30      # a species named fewer times than this is a thin sample
+REPORT_MIXUPS = 8
+_report_cache = {"at": 0.0, "value": None}
+
+
+def _has_table(conn, name: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (name,)).fetchone() is not None
+
+
+def _report_rows():
+    """(run_id, captures, detections by asset, latest reviews, active zones),
+    read-only. The run is `nightly`, or the last one to finish when there is
+    none. A database that is missing or has no tables yet reads as no rows; one
+    that can't be read raises, so a locked file is never reported as zeros."""
+    run_id, caps, dets, reviewed, zones_all = "nightly", {}, {}, {}, []
+    if DETECTIONS_DB.exists():
+        with contextlib.closing(fsio.connect_ro(DETECTIONS_DB, row_factory=True)) as conn:
+            if _has_table(conn, "runs"):
+                row = conn.execute(
+                    "SELECT run_id FROM runs WHERE run_id='nightly' OR finished_at IS NOT NULL "
+                    "ORDER BY run_id='nightly' DESC, finished_at DESC LIMIT 1").fetchone()
+                run_id = row["run_id"] if row else run_id
+                caps = {r["asset_id"]: r for r in conn.execute(
+                    "SELECT * FROM captures WHERE run_id=?", (run_id,))}
+                for d in conn.execute("SELECT * FROM detections WHERE run_id=?", (run_id,)):
+                    dets.setdefault(d["asset_id"], []).append(d)
+    if DB_PATH.exists():
+        with contextlib.closing(fsio.connect_ro(DB_PATH, row_factory=True)) as conn:
+            if _has_table(conn, "reviews"):
+                reviewed = latest_reviews(conn)
+                zones_all = active_zones(conn)
+    return run_id, caps, dets, reviewed, zones_all
+
+
+def _outside_zones(asset_id: str, rows: list, by_dev: dict) -> list:
+    """The capture's detections the review queue does not mark excluded."""
+    dev_zones = by_dev.get(zone_rule.device_for(asset_id.split(":", 1)[1], SIDECARS), [])
+    return [d for d in rows if not _excluded(
+        {"bbox": [d["bbox_x"], d["bbox_y"], d["bbox_w"], d["bbox_h"]],
+         "category": d["detector_class"]}, dev_zones)]
+
+
+def _report_window(run_id: str, caps: dict, dets: dict, reviews: list) -> dict:
+    """One window's scorecard. `reviews` holds only verdicts on `caps`."""
+    score = review_scoring.score_against_pipeline(
+        run_id, captures=caps, detections=dets, reviews=reviews, unjoinable=0)
+    cov, det, cls = score["coverage"], score["detector"], score["classifier"]
+    species = [{"tag": tag, "said": v["tp"] + v["fp"], "said_right": v["tp"],
+                "actual": v["tp"] + v["fn"], "found": v["tp"],
+                "thin": v["tp"] + v["fp"] < REPORT_THIN_BELOW}
+               for tag, v in cls["per_taxon"].items()]
+    return {
+        "coverage": {"captures": len(caps), "reviewed": len(reviews),
+                     "scored": cov["scored"], "unsure": cov["excluded_unsure"]},
+        "detector": {"fired": det["tp"] + det["fp"], "fired_on_empty": det["fp"],
+                     "empty_total": det["fp"] + det["tn"], "missed": det["fn"]},
+        "species": sorted(species, key=lambda s: (-s["said"], s["tag"])),
+        "mixups": [{"said": c["pipeline"], "was": c["human"], "n": c["n"]}
+                   for c in cls["confusion"][:REPORT_MIXUPS]],
+    }
+
+
+@app.get("/api/report")
+def report():
+    """How often the detector and classifier agreed with the review verdicts,
+    over all captures of the latest run and those of the last 90 days. Leaves
+    out detections inside exclusion zones, as the queue does; `hoseid score`
+    does not. Cached for REPORT_TTL_S. hoseserv's Camera Review page reads it:
+    renaming a key here breaks that panel silently."""
+    now = time.monotonic()
+    if _report_cache["value"] is not None and now - _report_cache["at"] < REPORT_TTL_S:
+        return _report_cache["value"]
+    run_id, caps, dets, reviewed, zones_all = _report_rows()
+    reviews = [review_scoring._row_to_review(r) for a, r in reviewed.items() if a in caps]
+    if zones_all:
+        by_dev = {}
+        for z in zones_all:
+            by_dev.setdefault(z["device_id"], []).append(z)
+        # only reviewed captures are scored, so only their sidecars are read
+        dets = {rv.asset_id: _outside_zones(rv.asset_id, dets.get(rv.asset_id, []), by_dev)
+                for rv in reviews}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=REPORT_RECENT_DAYS)
+    recent = {a: c for a, c in caps.items()
+              if datetime.fromisoformat(c["capture_time"]).astimezone(timezone.utc) >= cutoff}
+    value = {
+        "run_id": run_id, "generated_at": now_iso(), "recent_days": REPORT_RECENT_DAYS,
+        "windows": {
+            "all": _report_window(run_id, caps, dets, reviews),
+            "recent": _report_window(run_id, recent, dets,
+                                     [rv for rv in reviews if rv.asset_id in recent]),
+        },
+    }
+    _report_cache.update(at=now, value=value)
+    return value
 
 
 @app.get("/images/{rel:path}")

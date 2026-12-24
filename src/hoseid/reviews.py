@@ -266,8 +266,15 @@ def _prf(tp: int, fp: int, fn: int) -> dict[str, Any]:
     }
 
 
-def score_against_pipeline(run_id: str, config_path: Path | None = None) -> dict:
+def score_against_pipeline(run_id: str, config_path: Path | None = None, *,
+                           captures=None, detections=None, reviews=None,
+                           unjoinable=None) -> dict:
     """Score a pipeline run against P's review verdicts.
+
+    With all of `captures`, `detections`, `reviews` and `unjoinable` given,
+    no database is opened: the caller has already loaded them (read-only,
+    zone-filtered, window-sliced). With none given, the command-line behaviour
+    is unchanged — the loaders run against the pipeline databases.
 
     Reported in two layers, because they fail independently and have different fixes:
 
@@ -288,10 +295,15 @@ def score_against_pipeline(run_id: str, config_path: Path | None = None) -> dict
                        if not k.startswith("_")}
     declined = set(cfg["declined_to_name"]["taxa"])
 
-    caps, dets = _capture_rows(run_id)
-    reviews = latest_reviews()
-
-    unjoined = count_unjoinable()   # current verdicts with no asset_id: unscorable, still counted
+    given = [x is not None for x in (captures, detections, reviews, unjoinable)]
+    if not any(given):
+        caps, dets = _capture_rows(run_id)
+        reviews = latest_reviews()
+        unjoined = count_unjoinable()   # current verdicts with no asset_id: unscorable, still counted
+    elif all(given):
+        caps, dets, unjoined = captures, detections, unjoinable
+    else:
+        raise ValueError("captures, detections, reviews and unjoinable must be given together")
     not_in_run = 0          # joined, but this run never processed that capture
     excluded_unsure = 0
 
