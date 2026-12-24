@@ -26,6 +26,19 @@ Part of this repo's agent notes; `AGENTS.md` at the repo root is the short list 
   fetch-state.json); those keys are a contract with the `fetch-*` rules in
   hoseserv docs/ALERTS.md. Unless hoseflow reports a notification sent, it
   falls back to `notify()` (ntfy).
+- An event that never reached hoseserv (`common.never_reached`: refused or
+  timed out while connecting) is held in fetch-state.json and resent by
+  `alerts.process` on later daemon ticks. Anything else (a response, a read
+  timeout, "Connection aborted") may mean hoseflow already acted, so it is
+  never resent. The first failure counts toward "alerts DOWN"; refused
+  resends don't. Keys, which hoseserv ignores:
+  - `pending_alerts`: list of {asset_id, detection_id, queued_at (epoch s),
+    event (the full payload)}; at most 100, dropped after 6 h, drops logged.
+  - `pending_assets`: {asset_id: epoch s recorded}, captures not yet checked.
+    Written as each source returns, removed in the same write that holds the
+    capture's unsent events, dropped after 6 h. A failed pipeline leaves them
+    for the next run (`pending_assets_last_retry_at`: at most every 5 minutes
+    when nothing new arrives).
 - `~/trailcam/derived/fetch-state.json` (written atomically by
   `fetchers/common.py State`) is a contract with hoseserv's System page, which
   reads it for one "Trail-cam fetch" row per source

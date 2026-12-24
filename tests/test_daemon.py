@@ -27,6 +27,7 @@ if "requests" in _missing:
 try:
     from fetchers import daemon
     from fetchers.arlo import LibraryFrozenError, SessionDeadError
+    from fetchers.common import State
     requests = daemon.requests
 finally:
     for m in _missing:
@@ -355,3 +356,31 @@ def test_wait_any_wakes_on_either_event_or_times_out():
     started = time.time()
     assert daemon.wait_any([a, b], 5) is True
     assert time.time() - started < 1
+
+
+def test_restart_exit_between_sources_keeps_the_first_sources_captures(tmp_path, monkeypatch):
+    """Reveal lands a capture, then Arlo exits the process for a restart."""
+    monkeypatch.setattr(daemon, "report_health", lambda *a, **kw: None)
+    state = State(tmp_path / "s.json")
+    kw = {"cfg": {}, "state": state, "failures": {"reveal": 0, "arlo": 0},
+          "login_at": time.time() - 61 * MIN, "once": False, "stop": lambda: None}
+    assert daemon.run_and_record("reveal", lambda: ["sha256:aa11"], **kw) == ["sha256:aa11"]
+
+    def dead():
+        raise SessionDeadError("401")
+    with pytest.raises(SystemExit):
+        daemon.run_and_record("arlo", dead, **kw)
+    assert list(State(state.path).get("pending_assets")) == ["sha256:aa11"]
+
+
+def test_alerts_pass_runs_without_new_captures_and_never_raises(monkeypatch):
+    calls, logged = [], []
+
+    def process(cfg, state, fresh):
+        calls.append(fresh)
+        raise RuntimeError("boom")
+    monkeypatch.setattr(daemon.alerts, "process", process)
+    monkeypatch.setattr(daemon, "log", logged.append)
+    daemon.tick({}, None, [])
+    assert calls == [[]]
+    assert logged == ["alerts: ERROR RuntimeError: boom"]

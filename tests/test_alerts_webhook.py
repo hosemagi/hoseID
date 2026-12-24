@@ -1,13 +1,17 @@
 """fetchers.alerts: detections are forwarded to the hoseflow webhook
 (policy lives there), exclusion zones still apply here, and a failing
 webhook raises one operator alert instead of silently dropping pages."""
+import contextlib
 import json
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import requests
+import urllib3
 
-from fetchers import alerts
+from fetchers import alerts, common
 from fetchers.common import State
 
 
@@ -265,3 +269,321 @@ def test_matched_but_undelivered_counts_toward_down_alert(det_db, webhook, opera
     for _ in range(alerts.WEBHOOK_FAIL_ALERT_AFTER):
         assert alerts.check_and_alert(CFG, state, ["sha256:aa11"]) == 0
     assert len(operator) == 1 and "DOWN" in operator[0][0]
+
+
+def _conn_error(reason):
+    """requests' ConnectionError as its adapter raises it."""
+    return requests.exceptions.ConnectionError(
+        urllib3.exceptions.MaxRetryError(None, "/hooks/x", reason))
+
+
+def _refused():
+    return _conn_error(urllib3.exceptions.NewConnectionError(None, "Connection refused"))
+
+
+@pytest.mark.parametrize("connect, reached", [
+    (ConnectionRefusedError(61, "Connection refused"), False),
+    (TimeoutError("timed out"), False),   # while connecting
+    (None, True),                         # connected, then dropped: "Connection aborted"
+], ids=["refused", "connect-timeout", "aborted"])
+def test_never_reached_on_errors_requests_really_raises(monkeypatch, connect, reached):
+    """Only the socket is faked, so this follows how requests/urllib3 wrap it."""
+    import socket
+
+    def create_connection(*a, **kw):
+        if connect:
+            raise connect
+        ours, theirs = socket.socketpair()
+        theirs.close()
+        return ours
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setattr(urllib3.util.connection, "create_connection", create_connection)
+    with pytest.raises(requests.exceptions.RequestException) as e:
+        requests.post("http://127.0.0.1:9/hooks/x", json={}, timeout=1)
+    assert common.never_reached(e.value) is not reached
+
+
+class Poster:
+    """Fake requests.post. `script` is consumed one item per call: an exception
+    is raised, "undelivered" and None (sent) are answered. `then` follows it."""
+
+    def __init__(self):
+        self.calls, self.script, self.then = [], [], None
+
+    def post(self, url, json=None, **kw):
+        self.calls.append((json["asset_id"], json["taxon"]))
+        what = self.script.pop(0) if self.script else self.then
+        if isinstance(what, Exception):
+            raise what
+        result = ("error:notification_undelivered:ch:1/1:429" if what == "undelivered"
+                  else "notification:sent:ch:p5")
+
+        class Resp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"fired": True, "results": {"lion": {"wildlife-notify.send": result}}}
+        return Resp()
+
+
+@pytest.fixture
+def poster(monkeypatch):
+    p = Poster()
+    monkeypatch.setattr(alerts.requests, "post", p.post)
+    return p
+
+
+@pytest.fixture
+def logged(monkeypatch):
+    lines = []
+    monkeypatch.setattr(alerts, "log", lines.append)
+    return lines
+
+
+@pytest.fixture
+def pipeline(monkeypatch):
+    """Stands in for detect/classify: `result` is returned, or raised."""
+    class P:
+        runs, result = 0, True
+
+        def run(self):
+            self.runs += 1
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+    p = P()
+    monkeypatch.setattr(alerts, "run_pipeline_incremental", p.run)
+    return p
+
+
+@pytest.fixture
+def state(tmp_path):
+    return State(tmp_path / "s.json")
+
+
+AA = "sha256:aa11"
+BB = "sha256:bb22"
+BOTH = [(AA, "mountain_lion"), (AA, "blacktail")]
+
+
+@pytest.fixture
+def second_capture(det_db):
+    conn = sqlite3.connect(det_db)
+    conn.execute(f"INSERT INTO captures VALUES ('{BB}', 'nightly', 'Bench', "
+                 "'2026-10-26T13:00:00+00:00', 'image')")
+    conn.execute(f"INSERT INTO detections VALUES ('d9', '{BB}', 'nightly', .1, .1, .1, .1, "
+                 "'animal', .9, 'black_bear', NULL, NULL, NULL, NULL)")
+    conn.commit()
+    conn.close()
+
+
+def _hold(state, *ids, at=1000.0):
+    state.set(alerts.PENDING_ALERTS_KEY, [
+        {"asset_id": a, "detection_id": f"d-{a}", "queued_at": at,
+         "event": {"asset_id": a, "taxon": "bear", "label": "bear", "station": "S"}}
+        for a in ids])
+
+
+def _held(state):
+    return [e["asset_id"] for e in State(state.path).get(alerts.PENDING_ALERTS_KEY, [])]
+
+
+def _unchecked(state):
+    return list(State(state.path).get(alerts.PENDING_ASSETS_KEY, {}))
+
+
+def test_refused_then_recovered_sends_each_event_once(det_db, poster, pipeline, operator, state):
+    poster.then = _refused()
+    assert alerts.process(CFG, state, [AA]) == 0
+    assert poster.calls == BOTH
+    held = State(state.path).get(alerts.PENDING_ALERTS_KEY)
+    assert [(e["asset_id"], e["detection_id"]) for e in held] == [(AA, "d1"), (AA, "d2")]
+    # what the page's "when" is templated from is kept with the event
+    assert held[0]["event"]["capture_hhmm"] == "05:50"
+    assert _unchecked(state) == []
+
+    poster.then = None
+    poster.calls.clear()
+    reloaded = State(state.path)
+    assert alerts.process(CFG, reloaded, []) == 2
+    assert alerts.process(CFG, reloaded, []) == 0
+    assert poster.calls == BOTH
+    assert _held(state) == []
+    assert pipeline.runs == 1
+    assert operator == []
+
+
+def test_connect_timeout_is_held(det_db, poster, operator, state):
+    poster.then = requests.exceptions.ConnectTimeout("connect timed out")
+    alerts.check_and_alert(CFG, state, [AA])
+    assert _held(state) == [AA, AA]
+
+
+MAYBE_ACTED = [
+    requests.exceptions.ReadTimeout("read timed out"),
+    _conn_error(urllib3.exceptions.ProtocolError("Connection aborted.")),
+    requests.exceptions.ConnectionError(urllib3.exceptions.ProtocolError("Connection aborted.")),
+    requests.exceptions.SSLError("bad cert"),
+    requests.exceptions.HTTPError("500 Server Error"),
+    "undelivered",
+]
+
+
+@pytest.mark.parametrize("outcome", MAYBE_ACTED, ids=repr)
+def test_not_resent_when_hoseflow_may_have_acted(det_db, poster, operator, state, outcome):
+    poster.then = outcome
+    alerts.check_and_alert(CFG, state, [AA])
+    assert _held(state) == []
+    assert state.get("alert_webhook_failures") == 1
+
+    _hold(state, "a1", "a2")   # the same outcome on a resend drops the event too
+    poster.calls.clear()
+    alerts._retry_pending(CFG, state, 1000.0)
+    assert [a for a, _ in poster.calls] == ["a1", "a2"]
+    assert _held(state) == []
+    assert state.get("alert_webhook_failures") == 2   # one pass counts once
+    assert operator == []
+
+
+def test_resend_stops_at_first_refusal_and_keeps_the_rest(poster, operator, state):
+    _hold(state, "a1", "a2", "a3")
+    poster.script = [None, _refused()]
+    assert alerts._retry_pending(CFG, state, 1000.0) == 1
+    assert [a for a, _ in poster.calls] == ["a1", "a2"]
+    assert _held(state) == ["a2", "a3"]
+
+
+def test_answered_event_is_removed_before_the_next_is_sent(poster, state, monkeypatch):
+    _hold(state, "a1", "a2")
+    seen = []
+
+    def post(url, json=None, **kw):
+        seen.append(_held(state))
+        return poster.post(url, json=json)
+    monkeypatch.setattr(alerts.requests, "post", post)
+    alerts._retry_pending(CFG, state, 1000.0)
+    assert seen == [["a1", "a2"], ["a2"]]
+
+
+def test_held_alert_expires_after_6h(poster, logged, state):
+    _hold(state, "a1")
+    alerts._retry_pending(CFG, state, 1000.0 + 6 * 3600 + 1)
+    assert poster.calls == [] and _held(state) == []
+    assert any("a1" in m and "expired" in m for m in logged)
+    _hold(state, "a2")
+    assert alerts._retry_pending(CFG, state, 1000.0 + 6 * 3600) == 1
+
+
+def test_held_alerts_are_capped_at_100(det_db, poster, operator, logged, state):
+    _hold(state, *[f"a{i}" for i in range(99)], at=datetime.now(UTC).timestamp())
+    poster.then = _refused()
+    alerts.check_and_alert(CFG, state, [AA])
+    held = _held(state)
+    assert len(held) == 100
+    assert held[0] == "a1" and held[-2:] == [AA, AA]   # the oldest went
+    assert any("asset a0)" in m and "cap" in m for m in logged)
+
+
+def test_same_detection_is_held_once(det_db, poster, operator, state):
+    poster.then = _refused()
+    alerts.check_and_alert(CFG, state, [AA])
+    alerts.check_and_alert(CFG, state, [AA])
+    assert _held(state) == [AA, AA]   # d1 and d2
+
+
+def test_refused_resends_do_not_count_toward_down(det_db, poster, pipeline, operator, state):
+    poster.then = _refused()
+    alerts.process(CFG, state, [AA])
+    for _ in range(5):
+        alerts.process(CFG, state, [])
+    assert state.get("alert_webhook_failures") == 1   # the batch itself, once
+    assert operator == []
+
+
+def test_long_outage_still_pages_down_then_recovers(det_db, poster, pipeline, operator, state):
+    """Refused batches are held, and still count: 3 in a row is an outage."""
+    poster.then = _refused()
+    for _ in range(alerts.WEBHOOK_FAIL_ALERT_AFTER + 1):
+        alerts.process(CFG, state, [AA])
+    assert [t for t, _ in operator] == ["hoseid alerts DOWN"]
+    poster.then = None
+    alerts.process(CFG, state, [])
+    assert [t for t, _ in operator] == ["hoseid alerts DOWN", "hoseid alerts recovered"]
+    assert state.get("alert_webhook_failures") == 0
+
+
+def test_batch_with_nothing_to_send_is_not_a_recovery(det_db, poster, operator, state):
+    state.set("alert_webhook_failures", alerts.WEBHOOK_FAIL_ALERT_AFTER)
+    alerts.check_and_alert(CFG, state, ["sha256:no-such-capture"])
+    assert operator == []
+    assert state.get("alert_webhook_failures") == alerts.WEBHOOK_FAIL_ALERT_AFTER
+
+
+@pytest.mark.parametrize("failure", [False, RuntimeError("detect timed out")], ids=repr)
+def test_failed_pipeline_keeps_captures_for_the_next_good_run(
+        det_db, second_capture, poster, pipeline, operator, state, failure):
+    pipeline.result = failure
+    with contextlib.suppress(RuntimeError):
+        alerts.process(CFG, state, [AA], now=1000.0)
+    assert _unchecked(state) == [AA]
+    assert poster.calls == []
+
+    # the next run is triggered by another capture: it alerts on both
+    pipeline.result = True
+    alerts.process(CFG, state, [BB], now=1030.0)
+    assert poster.calls == [*BOTH, (BB, "black_bear")]
+    assert _unchecked(state) == []
+
+
+def test_old_captures_alone_run_the_pipeline_every_5_minutes(
+        det_db, poster, pipeline, operator, state):
+    pipeline.result = False
+    alerts.process(CFG, state, [AA], now=1000.0)
+    alerts.process(CFG, state, [], now=1299.0)
+    assert pipeline.runs == 1
+    pipeline.result = True
+    alerts.process(CFG, state, [], now=1300.0)
+    assert pipeline.runs == 2
+    assert poster.calls == BOTH
+    alerts.process(CFG, state, [], now=2000.0)
+    assert pipeline.runs == 2   # nothing left to check
+
+
+def test_unchecked_capture_expires_after_6h(pipeline, logged, state):
+    pipeline.result = False
+    alerts.process(CFG, state, [AA], now=1000.0)
+    alerts.process(CFG, state, [], now=1000.0 + 6 * 3600 + 1)
+    assert pipeline.runs == 1 and _unchecked(state) == []
+    assert any(AA in m and "expired" in m for m in logged)
+
+
+def test_unreadable_capture_neither_blocks_nor_repeats_the_others(
+        det_db, second_capture, poster, pipeline, operator, state, monkeypatch):
+    real = alerts._device_for
+
+    def device_for(digest):
+        if digest == "aa11":
+            raise OSError("sidecar unreadable")
+        return real(digest)
+    monkeypatch.setattr(alerts, "_device_for", device_for)
+    alerts.process(CFG, state, [AA, BB], now=1000.0)
+    alerts.process(CFG, state, [], now=1300.0)
+    assert poster.calls == [(BB, "black_bear")]   # paged once
+    assert _unchecked(state) == [AA]
+
+
+def test_capture_is_cleared_in_the_write_that_holds_its_events(det_db, poster, operator, state,
+                                                               monkeypatch):
+    alerts.record_pending_assets(state, [AA])
+    poster.then = _refused()
+    on_disk = []
+    write = common.atomic_write_text
+
+    def spy(path, text, **kw):
+        on_disk.append(json.loads(text))
+        write(path, text, **kw)
+    monkeypatch.setattr(common, "atomic_write_text", spy)
+    alerts.check_and_alert(CFG, state, [AA])
+    assert on_disk[0][alerts.PENDING_ASSETS_KEY] == {}
+    assert len(on_disk[0][alerts.PENDING_ALERTS_KEY]) == 2

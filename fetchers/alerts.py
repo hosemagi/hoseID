@@ -35,14 +35,14 @@ import fcntl
 import json
 import sqlite3
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import requests  # noqa: F401  (tests patch alerts.requests.post)
 import urllib3
 
 from .common import (DEFAULT_WEBHOOK, State, hoseflow_results, log, notify,
-                     notifications_sent, post_to_hoseflow)
+                     notifications_sent, post_to_hoseflow_checked)
 from hoseid import fsio, zones  # noqa: E402 (sys.path set by .common)
 from hoseid.site import TZ as LOCAL_TZ  # noqa: E402 (sys.path set by .common)
 
@@ -55,6 +55,12 @@ PIPELINE_LOCK = Path.home() / "trailcam/derived/.pipeline.lock"
 SEX_CURRENT = Path.home() / "trailcam/derived/training/sex/current"
 
 WEBHOOK_FAIL_ALERT_AFTER = 3
+PENDING_ALERTS_KEY = "pending_alerts"
+PENDING_ASSETS_KEY = "pending_assets"
+PENDING_ASSETS_RETRY_KEY = "pending_assets_last_retry_at"
+PENDING_ALERTS_CAP = 100
+PENDING_TTL_S = 6 * 3600   # both lists: an older page is no longer worth sending
+PENDING_ASSETS_RETRY_S = 5 * 60
 # The buck/doe step is best-effort: capped so a backlog (first run, or after
 # a retrain is rewound) can't hold the lock for long, newest crops first.
 SEX_STEP_LIMIT = 200
@@ -68,7 +74,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 def _local_capture_time(capture_time_iso: str) -> datetime:
     t = datetime.fromisoformat(capture_time_iso)
     if t.tzinfo is None:
-        t = t.replace(tzinfo=timezone.utc)
+        t = t.replace(tzinfo=UTC)
     return t.astimezone(LOCAL_TZ)
 
 
@@ -224,10 +230,60 @@ def build_event(det, cap, device_id: str | None, image: Path | None,
     }
 
 
-def _post_event(cfg: dict, event: dict) -> dict | None:
-    """POST one event; returns hoseflow's {fired, results} or None on failure."""
+def _post_event(cfg: dict, event: dict) -> tuple[dict | None, bool]:
+    """POST one event; (hoseflow's {fired, results} or None, never_reached)."""
     url = cfg.get("hoseflow_url") or DEFAULT_WEBHOOK
-    return post_to_hoseflow(url, cfg.get("hoseflow_api_key", ""), event, "alerts")
+    return post_to_hoseflow_checked(url, cfg.get("hoseflow_api_key", ""), event, "alerts")
+
+
+def _describe(entry: dict) -> str:
+    event = entry["event"]
+    return f"{event['label']} @ {event['station']} (asset {entry['asset_id']})"
+
+
+def _pending_alerts(state: State, now: float) -> list[dict]:
+    """The held events, oldest first; expired ones are dropped and logged."""
+    entries = state.get(PENDING_ALERTS_KEY, [])
+    kept = [e for e in entries if now - e["queued_at"] <= PENDING_TTL_S]
+    if len(kept) != len(entries):
+        for e in entries:
+            if e not in kept:
+                log(f"alerts: dropping held alert {_describe(e)}: expired")
+        state.set(PENDING_ALERTS_KEY, kept)
+    return kept
+
+
+def _with_held(entries: list[dict], held: list[dict]) -> list[dict]:
+    """entries plus newly held ones, one per (asset, detection), the oldest
+    dropped (and logged) past the cap."""
+    keys = {(e["asset_id"], e["detection_id"]) for e in held}
+    merged = [e for e in entries
+              if (e["asset_id"], e["detection_id"]) not in keys] + held
+    for e in merged[:-PENDING_ALERTS_CAP]:
+        log(f"alerts: dropping held alert {_describe(e)}: "
+            f"over the cap of {PENDING_ALERTS_CAP}")
+    return merged[-PENDING_ALERTS_CAP:]
+
+
+def record_pending_assets(state: State, asset_ids: list[str],
+                          now: float | None = None) -> None:
+    """Remember new captures as unchecked ({asset_id: epoch s recorded})."""
+    pending = state.get(PENDING_ASSETS_KEY, {})
+    now = datetime.now(UTC).timestamp() if now is None else now
+    new = {a: now for a in asset_ids if a not in pending}
+    if new:
+        state.set(PENDING_ASSETS_KEY, {**pending, **new})
+
+
+def _pending_assets(state: State, now: float) -> list[str]:
+    """The unchecked captures; expired ones are dropped and logged."""
+    pending = state.get(PENDING_ASSETS_KEY, {})
+    kept = {a: t for a, t in pending.items() if now - t <= PENDING_TTL_S}
+    if len(kept) != len(pending):
+        for a in pending.keys() - kept.keys():
+            log(f"alerts: dropping unchecked capture {a}: expired")
+        state.set(PENDING_ASSETS_KEY, kept)
+    return list(kept)
 
 
 def _undelivered(response: dict) -> bool:
@@ -258,48 +314,133 @@ def _track_failures(cfg_all: dict, state: State, failed: list[dict]) -> None:
                title="hoseid alerts DOWN")
 
 
+def _log_response(event: dict, response: dict) -> int:
+    """Log what hoseflow did with one event; returns notifications sent."""
+    n = notifications_sent(response)
+    if _undelivered(response):
+        log(f"alerts: ERROR {event['label']} @ {event['station']} matched but "
+            f"was not delivered: {json.dumps(response['results'])}")
+    if response.get("results"):
+        log(f"alerts: {event['label']} @ {event['station']} -> "
+            f"{json.dumps(response['results'])}")
+    if n:
+        log(f"alerts: SENT {n} for {event['label']} - {event['station']}")
+    return n
+
+
+def _retry_pending(cfg_all: dict, state: State, now: float) -> int:
+    """Resend held events, oldest first, until hoseserv refuses one; returns
+    notifications sent. An event leaves the list as soon as hoseflow may have
+    acted on it, whatever the outcome. A refusal is not counted toward DOWN
+    (the event's first failure was); a pass that got through counts once."""
+    entries = _pending_alerts(state, now)
+    sent = done = 0
+    failed: list[dict] = []
+    for i, entry in enumerate(entries):
+        event = entry["event"]
+        response, unreached = _post_event(cfg_all.get("alerts", {}), event)
+        if unreached:
+            break
+        done += 1
+        state.set(PENDING_ALERTS_KEY, entries[i + 1:])
+        if response is None:
+            log(f"alerts: dropping held alert {_describe(entry)}: "
+                "the resend failed after it was sent")
+            failed.append(event)
+            continue
+        sent += _log_response(event, response)
+        if _undelivered(response):
+            failed.append(event)
+    if done:
+        log(f"alerts: {done} held alert(s) resent, {len(entries) - done} still held")
+        _track_failures(cfg_all, state, failed)
+    return sent
+
+
+def _asset_events(conn, asset_id: str, active: list[dict]) -> list[tuple[str, dict]]:
+    """(detection_id, event) for each detection of one capture outside the
+    exclusion zones."""
+    cap = conn.execute(
+        "SELECT * FROM captures WHERE asset_id=? ORDER BY rowid DESC LIMIT 1",
+        (asset_id,)).fetchone()
+    if not cap:
+        return []
+    digest = asset_id.split(":", 1)[1]
+    device = _device_for(digest)
+    buck_prob = capture_buck_prob(conn, asset_id, cap["run_id"])
+    thr = buck_threshold() if buck_prob is not None else None
+    return [
+        (det["detection_id"],
+         build_event(det, cap, device, _alert_image(det, digest), buck_prob, thr))
+        for det in conn.execute(
+            "SELECT * FROM detections WHERE asset_id=? AND run_id=?",
+            (asset_id, cap["run_id"]))
+        if not _in_zone(det, device, active)]
+
+
 def check_and_alert(cfg_all: dict, state: State, asset_ids: list[str]) -> int:
-    """Forward fresh detections to hoseflow; returns notifications sent."""
+    """Forward the captures' detections to hoseflow; returns notifications
+    sent. Each capture leaves pending_assets in the same write that holds its
+    unreached events, so a later failure can't post it again. One that can't
+    be read stays pending and doesn't block the others."""
     cfg = cfg_all.get("alerts", {})
     if not asset_ids:
         return 0
     conn = fsio.connect_ro(DETECTIONS_DB, row_factory=True)
     active = _active_zones()
-    sent = 0
+    sent = posted = 0
     failed: list[dict] = []
 
     for asset_id in asset_ids:
-        cap = conn.execute(
-            "SELECT * FROM captures WHERE asset_id=? ORDER BY rowid DESC LIMIT 1",
-            (asset_id,)).fetchone()
-        if not cap:
+        try:
+            events = _asset_events(conn, asset_id, active)
+        except Exception as e:  # noqa: BLE001 - one bad capture must not block the rest
+            log(f"alerts: ERROR reading {asset_id}: {type(e).__name__}: {e}")
             continue
-        digest = asset_id.split(":", 1)[1]
-        device = _device_for(digest)
-        buck_prob = capture_buck_prob(conn, asset_id, cap["run_id"])
-        thr = buck_threshold() if buck_prob is not None else None
-
-        for det in conn.execute(
-                "SELECT * FROM detections WHERE asset_id=? AND run_id=?",
-                (asset_id, cap["run_id"])):
-            if _in_zone(det, device, active):
-                continue
-            event = build_event(det, cap, device, _alert_image(det, digest), buck_prob, thr)
-            response = _post_event(cfg, event)
+        now = datetime.now(UTC).timestamp()
+        held: list[dict] = []
+        for detection_id, event in events:
+            response, unreached = _post_event(cfg, event)
+            posted += 1
+            if unreached:
+                held.append({"asset_id": asset_id, "detection_id": detection_id,
+                             "queued_at": now, "event": event})
             if response is None:
                 failed.append(event)
                 continue
-            n = notifications_sent(response)
-            sent += n
+            sent += _log_response(event, response)
             if _undelivered(response):
-                log(f"alerts: ERROR {event['label']} @ {event['station']} matched but "
-                    f"was not delivered: {json.dumps(response['results'])}")
                 failed.append(event)
-            if response.get("results"):
-                log(f"alerts: {event['label']} @ {event['station']} -> "
-                    f"{json.dumps(response['results'])}")
-            if n:
-                log(f"alerts: SENT {n} for {event['label']} - {event['station']}")
+        changes = {}
+        if held:
+            changes[PENDING_ALERTS_KEY] = _with_held(_pending_alerts(state, now), held)
+        pending = state.get(PENDING_ASSETS_KEY, {})
+        if asset_id in pending:
+            changes[PENDING_ASSETS_KEY] = {a: t for a, t in pending.items() if a != asset_id}
+        if changes:
+            state.update(changes)
     conn.close()
-    _track_failures(cfg_all, state, failed)
+    if posted:   # a batch with nothing to send says nothing about the webhook
+        _track_failures(cfg_all, state, failed)
+    return sent
+
+
+def process(cfg_all: dict, state: State, fresh: list[str],
+            now: float | None = None) -> int:
+    """One daemon tick: resend held events, then analyze and alert on every
+    unchecked capture, at once when some are new and otherwise at most every
+    PENDING_ASSETS_RETRY_S. Returns notifications sent. A failed or raising
+    pipeline leaves the captures pending."""
+    now = datetime.now(UTC).timestamp() if now is None else now
+    record_pending_assets(state, fresh, now)
+    sent = _retry_pending(cfg_all, state, now)
+    due = _pending_assets(state, now)
+    if not due or (not fresh and
+                   now - state.get(PENDING_ASSETS_RETRY_KEY, 0) < PENDING_ASSETS_RETRY_S):
+        return sent
+    state.set(PENDING_ASSETS_RETRY_KEY, now)
+    if run_pipeline_incremental():
+        n = check_and_alert(cfg_all, state, due)
+        log(f"alerts: {len(due)} capture(s) analyzed, {n} alert(s)")
+        sent += n
     return sent

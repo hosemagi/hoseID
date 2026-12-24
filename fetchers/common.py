@@ -8,10 +8,11 @@ from __future__ import annotations
 import json
 import sys
 import tomllib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
+import urllib3
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
@@ -56,13 +57,17 @@ class State:
         return self.data.get(key, default)
 
     def set(self, key: str, value) -> None:
-        self.data[key] = value
+        self.update({key: value})
+
+    def update(self, values: dict) -> None:
+        """Set several keys in one write, so a crash can't split them."""
+        self.data.update(values)
         # 0644 keeps the mode the old write_text gave it (mkstemp makes 0600)
         atomic_write_text(self.path, json.dumps(self.data, indent=1), mode=0o644)
 
 
 def now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def download(url: str, dest: Path, timeout: int = 120, *,
@@ -141,29 +146,56 @@ def health_url(cfg: dict) -> str:
 DEFAULT_HEALTH_WEBHOOK = health_url({})
 
 
-def post_to_hoseflow(url: str, key: str, payload: dict,
-                     label: str) -> dict | None:
-    """POST one event to a hoseflow webhook; hoseflow's {fired, results}, or
-    None (logged under ``label``) on any failure. Never raises."""
+def never_reached(exc: Exception) -> bool:
+    """True only when the request was never sent: a connect timeout, or a
+    connection that could not be opened (urllib3 NewConnectionError). Any
+    other ConnectionError is not enough: requests also raises it for
+    "Connection aborted" after the request went out, when hoseflow may
+    already have acted."""
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    if not isinstance(exc, requests.exceptions.ConnectionError):
+        return False
+    # requests wraps urllib3's MaxRetryError, which holds the cause in .reason
+    reason = getattr(exc.args[0] if exc.args else None, "reason", None)
+    return isinstance(reason, urllib3.exceptions.NewConnectionError)
+
+
+def post_to_hoseflow_checked(url: str, key: str, payload: dict,
+                             label: str) -> tuple[dict | None, bool]:
+    """Like post_to_hoseflow, plus a second value: True when the host was
+    never reached (see never_reached), so the caller may queue a retry."""
     try:
         # hoseserv's self-signed cert: verify is off for loopback only.
         resp = requests.post(url, json=payload, timeout=30,
                              verify=hoseserv.verify_for(url),
                              headers=hoseserv.headers(key))
         resp.raise_for_status()
-        return resp.json()
-    except Exception as e:
-        # A 404 on the fetch-health post just means the webhook device does
-        # not exist on this node yet (nothing was seeded there), and the
-        # caller's ntfy fallback covers it: a plain line, not an ERROR. Any
-        # other label keeps its 404 as a real fault.
-        if (isinstance(e, requests.exceptions.HTTPError)
-                and getattr(getattr(e, "response", None), "status_code", None) == 404
-                and label == "health"):
-            log(f"{label}: no hoseflow device yet; using ntfy")
-            return None
-        log(f"{label}: ERROR hoseflow webhook failed: {type(e).__name__}: {e}")
-        return None
+        return resp.json(), False
+    except Exception as e:  # noqa: BLE001 - webhook must never raise
+        _log_post_failure(e, label)
+        return None, never_reached(e)
+
+
+def post_to_hoseflow(url: str, key: str, payload: dict,
+                     label: str) -> dict | None:
+    """POST one event to a hoseflow webhook; hoseflow's {fired, results}, or
+    None (logged under ``label``) on any failure. Never raises."""
+    body, _unreached = post_to_hoseflow_checked(url, key, payload, label)
+    return body
+
+
+def _log_post_failure(e: Exception, label: str) -> None:
+    # A 404 on the fetch-health post just means the webhook device does
+    # not exist on this node yet (nothing was seeded there), and the
+    # caller's ntfy fallback covers it: a plain line, not an ERROR. Any
+    # other label keeps its 404 as a real fault.
+    if (isinstance(e, requests.exceptions.HTTPError)
+            and getattr(getattr(e, "response", None), "status_code", None) == 404
+            and label == "health"):
+        log(f"{label}: no hoseflow device yet; using ntfy")
+        return
+    log(f"{label}: ERROR hoseflow webhook failed: {type(e).__name__}: {e}")
 
 
 def hoseflow_results(response: dict | None) -> list[str]:

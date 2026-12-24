@@ -179,6 +179,26 @@ def run_source(name: str, fn, *, cfg: dict, state: State,
         return []
 
 
+def run_and_record(name: str, fn, *, cfg: dict, state: State,
+                   failures: dict[str, int], login_at: float, once: bool,
+                   stop) -> list[str]:
+    """One source pass plus the pending-assets record: ids land in State
+    as soon as this source returns, before a later source can exit the
+    process for a restart and lose them."""
+    new = run_source(name, fn, cfg=cfg, state=state, failures=failures,
+                     login_at=login_at, once=once, stop=stop)
+    alerts.record_pending_assets(state, new)
+    return new
+
+
+def tick(cfg: dict, state: State, fresh: list[str]) -> None:
+    """One real-time alerts pass; a failure here must not kill the loop."""
+    try:
+        alerts.process(cfg, state, fresh)
+    except Exception as e:  # noqa: BLE001 - one bad tick must not kill the loop
+        log(f"alerts: ERROR {type(e).__name__}: {e}")
+
+
 def wait_any(events, timeout: float, tick: float = 1.0) -> bool:
     """Sleep until one of `events` is set or `timeout` passes. True if set."""
     deadline = time.time() + timeout
@@ -241,8 +261,9 @@ def main() -> int:
             wake.append(picam_watch.wanted)
 
     def run(name: str, fn) -> list[str]:
-        return run_source(name, fn, cfg=cfg, state=state, failures=failures,
-                          login_at=login_at, once=args.once, stop=arlo.stop)
+        return run_and_record(name, fn, cfg=cfg, state=state,
+                              failures=failures, login_at=login_at,
+                              once=args.once, stop=arlo.stop)
 
     log(f"hoseid-fetch up (reveal every {reveal_interval}s, "
         f"arlo sweep every {arlo_interval}s + event-driven, "
@@ -267,15 +288,9 @@ def main() -> int:
                 picam_watch.wanted.clear()   # before the pass: a notice during it asks again
             fresh += run("picam", lambda: picam_mod.poll(cfg, state, backfill_h))
             next_run["picam"] = time.time() + picam_interval
-        if fresh:
-            # Real-time path: analyze the new captures now, alert if warranted.
-            try:
-                if alerts.run_pipeline_incremental():
-                    n = alerts.check_and_alert(cfg, state, fresh)
-                    log(f"alerts: {len(fresh)} fresh capture(s) analyzed, "
-                        f"{n} alert(s)")
-            except Exception as e:
-                log(f"alerts: ERROR {type(e).__name__}: {e}")
+        # Real-time path on every tick: resend pending alerts, and analyze
+        # new captures (or retry pending assets at most every 5 minutes).
+        tick(cfg, state, fresh)
         if args.once:
             break
         # wake early for arlo events, otherwise tick towards the next poll
