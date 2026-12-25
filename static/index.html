@@ -98,13 +98,15 @@
     </div>
     <div id="indivChips"></div>
     <textarea id="notes" placeholder="notes… (n to focus, Esc to leave)"></textarea>
-    <button id="save">save &amp; next&nbsp;&nbsp;⏎</button>
+    <div style="display:flex;gap:6px"><button id="save" style="flex:1">save &amp; next&nbsp;&nbsp;⏎</button>
+      <button id="keeper" title="star this photo as a Keeper (l)">☆</button></div>
+    <div id="starMsg" class="hint" style="color:var(--warn)"></div>
     <div id="zonepanel"></div>
     <div class="hint">
       letter = tag, again = +1, <kbd>⇧</kbd>+letter = −1 · <kbd>space</kbd> play/pause video ·
       <kbd>⌫</kbd> empty+next · <kbd>⏎</kbd> save+next · <kbd>←</kbd><kbd>→</kbd>/<kbd>z</kbd> nav ·
       <kbd>x</kbd> boxes · <kbd>n</kbd> notes · <kbd>h</kbd> status ·
-      <kbd>⌃M</kbd>/<kbd>⌃F</kbd> sex · <kbd>1</kbd>–<kbd>9</kbd> name a person ·
+      <kbd>⌃M</kbd>/<kbd>⌃F</kbd> sex · <kbd>l</kbd> Keeper star · <kbd>1</kbd>–<kbd>9</kbd> name a person ·
       click box = exclude it · <kbd>a</kbd> = exclude ALL boxes · click zone = remove
     </div>
     <div id="saved">saved ✓</div>
@@ -118,6 +120,10 @@ let sel = new Map();                 // tag -> count
 let indiv = [];                      // named individuals for this capture (animals and/or people)
 let ZONES = {};                      // device_id -> active zones
 let SUPPRESSED = {};                 // device_id -> total suppressed count
+let keeperAssets = null;             // starred asset ids; null until /api/keepers has answered
+let starNote = '';                   // star message to show until the next photo
+const keeperBusy = new Set();        // asset ids with a star call in flight
+const NO_SIGHTING = ['empty', 'unsure', 'person', 'vehicle'];
 const $ = id => document.getElementById(id);
 const KEYMAP = {};
 const CATS = { '1': 'animal', '2': 'person', '3': 'vehicle' };
@@ -222,6 +228,7 @@ function paintTags() {
     el.classList.toggle('on', n > 0);
     el.querySelector('.count').textContent = n > 1 ? '×' + n : '';
   });
+  paintKeeper();   // the no-animal-tag warning follows the tags
 }
 
 async function loadQueue() {
@@ -243,6 +250,7 @@ async function show() {
   const item = queue[pos];
   $('done').style.display = item ? 'none' : 'block';
   $('imgwrap').style.display = item ? 'block' : 'none';
+  starNote = ''; paintKeeper();
   if (!item) { $('zonepanel').innerHTML = ''; return; }
   if (item.device_id && !(item.device_id in ZONES)) await loadZones(item.device_id);
   sel = new Map();
@@ -408,7 +416,56 @@ async function save(advance = true) {
     individual: body.individual, individual_confidence: body.individual_confidence,
     sex: body.sex };
   flashSaved();
-  if (advance) { pos++; show(); }
+  if (advance) {
+    const stuck = isStarred(item) && noSighting();
+    pos++; show();
+    if (stuck) { starNote = 'The last photo is starred, but it will not reach Keepers without an animal tag.'; paintKeeper(); }
+  }
+}
+
+// Keepers live in hoseserv; app.py passes the calls on. A 404 means this page
+// is newer than the running app.py: no button. On any other failure the button
+// stays, and pressing it tries again and says so if the star was not saved.
+async function loadKeepers() {
+  try {
+    const r = await fetch('/api/keepers');
+    if (r.status === 404) $('keeper').style.display = 'none';
+    if (r.ok) keeperAssets = new Set((await r.json()).assets || []);
+  } catch (e) { /* app.py unreachable */ }
+  paintKeeper();
+}
+
+const isStarred = item => !!(item && keeperAssets && keeperAssets.has(item.asset_id));
+// sync_wildlife_log.py makes a sighting only from an animal tag
+const noSighting = () => sel.size > 0 && [...sel.keys()].every(t => NO_SIGHTING.includes(t));
+
+// Star and message for the photo on screen, whichever reply just came in.
+function paintKeeper() {
+  const item = queue[pos], on = isStarred(item);
+  $('keeper').textContent = on ? '★' : '☆';
+  $('starMsg').textContent = starNote ||
+    (on && noSighting() ? 'Starred, but it will not reach Keepers without an animal tag.' : '');
+}
+
+async function toggleKeeper() {
+  const item = queue[pos];
+  if (!item || keeperBusy.has(item.asset_id)) return;
+  keeperBusy.add(item.asset_id);
+  starNote = '';
+  try {
+    let want = !isStarred(item);
+    if (keeperAssets === null) {         // state unknown so far: the press meant "star it"
+      await loadKeepers();
+      if (keeperAssets === null) throw new Error('keepers unavailable');
+      want = true;
+    }
+    await api('/api/keepers/' + encodeURIComponent(item.asset_id), { method: want ? 'PUT' : 'DELETE' });
+    want ? keeperAssets.add(item.asset_id) : keeperAssets.delete(item.asset_id);
+  } catch (e) {
+    starNote = queue[pos] === item ? 'Star not saved.' : 'Star not saved for an earlier photo.';
+  }
+  keeperBusy.delete(item.asset_id);
+  paintKeeper();
 }
 
 function flashSaved() {
@@ -451,6 +508,7 @@ document.addEventListener('keydown', ev => {
   else if (k === 'x') { showBoxes = !showBoxes; drawBoxes(queue[pos]); }
   else if (k === 'h') { showMeta = !showMeta; $('meta').style.display = showMeta ? '' : 'none'; localStorage.setItem('hideMeta', showMeta ? '0' : '1'); }
   else if (k === 'n') { ev.preventDefault(); $('notes').focus(); }
+  else if (k === 'l') { toggleKeeper(); }
   else if (k === 'a') {
     const item = queue[pos];
     if (!item) return;
@@ -462,6 +520,7 @@ document.addEventListener('keydown', ev => {
 });
 
 $('save').onclick = () => save();
+$('keeper').onclick = () => { $('keeper').blur(); toggleKeeper(); };
 $('indiv').onchange = () => {
   const v = $('indiv').value;
   $('indiv').value = ''; $('indiv').blur();   // back to the keymap
@@ -497,6 +556,7 @@ $('clip').addEventListener('loadeddata', syncVideoBoxes);
 
 if (!showMeta) $('meta').style.display = 'none';
 loadConfig().then(loadQueue);
+loadKeepers();
 </script>
 </body>
 </html>

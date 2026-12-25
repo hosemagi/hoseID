@@ -37,3 +37,14 @@ Part of this repo's agent notes; `AGENTS.md` at the repo root is the short list 
   say so in the final report instead of inventing a node/jsdom harness.
 - No query-stringed assets: the ?v= cache-buster convention does NOT
   apply here (that is a hoseserv convention).
+
+## Keeper star (☆/★, hotkey `l`)
+- The page calls `/api/keepers` here; `app.py` passes it on to hoseserv's
+  `/api/v1/keepers` with the key from the fetch credentials (the browser
+  cannot: hoseserv is another origin). Tests fake `fetchers.common.load_config`
+  and `hoseid.hoseserv.request`.
+- Contract with hoseserv: `PUT`/`DELETE /api/v1/keepers/capture/{asset_id}`
+  and `assets` in `GET /api/v1/keepers/ids`. A star on an unsynced capture
+  waits in hoseserv until `sync_wildlife_log.py` makes its sighting, which
+  needs an animal tag: `NO_SIGHTING` in index.html is `PRESET_TAGS` minus
+  that script's `ANIMAL_TAGS`.

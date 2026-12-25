@@ -49,7 +49,7 @@ from pydantic import BaseModel
 
 # this repo's src: the megadetector venv has no hoseid install
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
-from hoseid import fsio, reviews as review_scoring, zones as zone_rule
+from hoseid import fsio, hoseserv, reviews as review_scoring, zones as zone_rule
 from hoseid.schema import (
     EXCLUSION_ZONES_COLUMNS,
     REVIEWS_COLUMNS,
@@ -68,7 +68,7 @@ STATIC = Path(__file__).parent / "static"
 MAX_ZONE_AREA_FRAC = 0.25   # a single zone larger than this needs confirm
 INDIVIDUAL_SEP = "+"        # several individuals in one review: "Al+Ben"
 
-# (tag, hotkey); hotkeys must not collide with UI keys a/x/n/z/space/enter/arrows.
+# (tag, hotkey); hotkeys must not collide with UI keys a/h/l/n/x/z/space/enter/arrows.
 # "empty" and "unsure" are exclusive flags; every other tag carries a count.
 PRESET_TAGS = [
     ("empty", "e"), ("deer", "d"), ("bear", "b"), ("mountain-lion", "m"),
@@ -634,6 +634,52 @@ def queue(status: str = "unreviewed", device: str = "", sort: str = "conf",
     else:
         items.sort(key=lambda i: i["captured_at"] or "", reverse=True)
     return {"count": len(items), "items": items}
+
+
+def _keepers_call(method, path, body=None):
+    """One hoseserv Keepers call through the fetchers' config loader. Raises
+    HTTPException 502 when the config is missing or hoseserv fails, so the
+    review page can say the star was not saved."""
+    try:
+        from fetchers import common
+        cfg = common.load_config()
+    except Exception as e:
+        raise HTTPException(502, "star not saved") from e
+    key = hoseserv.api_key(cfg)
+    if not key:
+        raise HTTPException(502, "star not saved")
+    resp = hoseserv.request(method, hoseserv.base_url(cfg) + path, key,
+                            json=body, timeout=5, label="hoseserv keepers")
+    if resp is None:
+        raise HTTPException(502, "star not saved")
+    try:
+        return resp.json()
+    except Exception as e:
+        raise HTTPException(502, "star not saved") from e
+
+
+@app.get("/api/keepers")
+def keeper_assets():
+    data = _keepers_call("GET", "/api/v1/keepers/ids")
+    return {"ok": True, "assets": data.get("assets", [])}
+
+
+@app.put("/api/keepers/{asset_id}")
+def star_capture(asset_id: str):
+    im = all_images().get(asset_id)
+    if not im:
+        raise HTTPException(404, f"unknown asset {asset_id}")
+    _keepers_call("PUT", f"/api/v1/keepers/capture/{asset_id}",
+                  {"station": im.get("station"), "captured_at": im.get("captured_at")})
+    return {"ok": True, "starred": True}
+
+
+@app.delete("/api/keepers/{asset_id}")
+def unstar_capture(asset_id: str):
+    if asset_id not in all_images():
+        raise HTTPException(404, f"unknown asset {asset_id}")
+    _keepers_call("DELETE", f"/api/v1/keepers/capture/{asset_id}")
+    return {"ok": True, "starred": False}
 
 
 @app.get("/api/stats")
